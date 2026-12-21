@@ -35,18 +35,3 @@ The extension matches family prefixes on the last component of the ID, ignoring 
 | `openai` | `/v1/chat/completions` only when explicitly selected in `cliproxyapi.yml` |
 
 With Codex models present, `/live` defaults to the gateway's OpenAI Realtime endpoint (`/v1`), unless you configured `live.provider`, `live.endpoint` or `live.apiKey`. These defaults are in memory only. Your gateway must support Codex OAuth, WebRTC signaling and WebSocket upgrades. Audio is direct unless the gateway enables media relay. Model-specific features still depend on the route and upstream account.
-
-## Migrating from 0.4
-
-For recognized families, change `cliproxyapi/<id>` in model roles, presets and selectors to `<native-provider>/<id>`; for example `openai-codex/team/gpt-5`. Keep `cliproxyapi/<id>` for unrecognized models. The native Codex route replaces the old `/v1/responses?via=` workaround. Video Read follows the gateway’s `supports_video_read` flag when provided, otherwise OMP’s Responses metadata for that model.
-
-For opaque aliases or nonstandard routes, use `cliproxyapi.yml` in the active agent directory. `provider` replaces `codex_transport`; use one of the names in the table. `efforts` specifies the accepted list. A full ID overrides a bare ID, which overrides `"*"`. Restart OMP after changing this file.
-
-```yaml
-models:
-  team/private-alias:
-    provider: openai-codex
-    contextWindow: 128000
-    maxTokens: 16384
-    efforts: [low, medium, high]
-```
