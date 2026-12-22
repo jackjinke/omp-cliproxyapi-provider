@@ -26,7 +26,7 @@ The extension matches family prefixes on the last component of the ID, ignoring 
 
 | OMP provider | Gateway route |
 | --- | --- |
-| `anthropic` | `/v1/messages`, including native server compaction on eligible models |
+| `anthropic` | `/v1/messages`; server compaction is disabled, so OMP uses the next available compaction method |
 | `openai-codex` | `/backend-api/codex/responses`, including streaming compaction, with `/compact` for V1 |
 | `google` | `/v1beta/models/...:streamGenerateContent` |
 | `zai` | `/v1/messages` |

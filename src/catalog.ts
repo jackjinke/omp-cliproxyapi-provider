@@ -87,7 +87,7 @@ function modelFor(root: string, row: Row, id: string, overrides: Overrides): Gat
     thinking,
   };
   if (provider === "anthropic") {
-    model.remoteCompaction = { api, enabled: true };
+    model.remoteCompaction = { api, enabled: false };
     model.compat = { supportsLongCacheRetention: true, supportsEagerToolInputStreaming: true, replayUnsignedThinking: false };
   } else if (provider === "openai-codex") {
     const responses = `${baseUrl}/codex/responses`;

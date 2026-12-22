@@ -33,10 +33,11 @@ test("one gateway key supplies native routes, compaction endpoints and no per-pr
     expect([...api.providers.keys()].sort()).toEqual(["anthropic", "deepseek", "google", "openai-codex"]);
     const claude = api.providers.get("anthropic")!;
     expect(claude.models?.[0]).toMatchObject({ api: "anthropic-messages", baseUrl: root,
-      remoteCompaction: { enabled: true, api: "anthropic-messages" } });
+      remoteCompaction: { enabled: false } });
     const codex = api.providers.get("openai-codex")!;
     expect(codex.models?.[0]).toMatchObject({ api: "openai-codex-responses", baseUrl: `${root}/backend-api`,
-      remoteCompaction: { v2StreamingEnabled: true, v2Endpoint: `${root}/backend-api/codex/responses` },
+      remoteCompaction: { enabled: true, endpoint: `${root}/backend-api/codex/responses/compact`,
+        v2StreamingEnabled: true, v2Endpoint: `${root}/backend-api/codex/responses` },
       compat: { supportsVideoRead: true } });
     expect(api.providers.get("google")?.models?.[0]).toMatchObject({ api: "google-generative-ai", baseUrl: `${root}/v1beta` });
     expect(api.providers.get("deepseek")?.models?.[0]).toMatchObject({ api: "openai-completions", baseUrl: `${root}/v1` });

@@ -1,6 +1,6 @@
 {
   "name": "omp-cliproxyapi-provider",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Discover CLIProxyAPI models and route OMP's native providers through the gateway",
   "type": "module",
   "license": "MIT",
