@@ -1,5 +1,3 @@
-import { isRecord } from "@oh-my-pi/pi-utils";
-
 const LIVE_MODEL = "gpt-live-1.1-codex";
 const CALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SERVICE_ID = "omp-cliproxyapi-live";
@@ -11,7 +9,7 @@ const VOICE_ALIASES: Readonly<Record<string, string>> = {
 
 export interface LiveBridge {
   readonly endpoint: string;
-  readonly owned: boolean;
+  readonly pid?: number;
   stop(): void;
 }
 
@@ -74,14 +72,17 @@ function formatInitialItems(items: unknown): string {
   if (!Array.isArray(items) || !items.length) return "";
   const lines: string[] = [];
   for (const item of items) {
-    if (!isRecord(item) || !Array.isArray(item.content)) continue;
-    const role = item.role === "assistant" ? "Assistant" : item.role === "user" ? "User" : undefined;
+    if (!item || typeof item !== "object" || !("content" in item) || !Array.isArray(item.content)) continue;
+    const roleVal = "role" in item ? item.role : undefined;
+    const role = roleVal === "assistant" ? "Assistant" : roleVal === "user" ? "User" : undefined;
     if (!role) continue;
-    const text = item.content
-      .filter((c): c is { text: string } => isRecord(c) && typeof c.text === "string" && c.text.trim() !== "")
-      .map(c => c.text.trim())
-      .join("\n");
-    if (text) lines.push(`${role}: ${text}`);
+    const parts: string[] = [];
+    for (const part of item.content) {
+      if (part && typeof part === "object" && "text" in part && typeof part.text === "string" && part.text.trim()) {
+        parts.push(part.text.trim());
+      }
+    }
+    if (parts.length) lines.push(`${role}: ${parts.join("\n")}`);
   }
   return lines.length ? `Earlier conversation:\n${lines.join("\n")}` : "";
 }
@@ -91,16 +92,16 @@ function formatInitialItems(items: unknown): string {
 function translateClientMessage(raw: string): string[] {
   let msg: unknown;
   try { msg = JSON.parse(raw); } catch { return [raw]; }
-  if (!isRecord(msg) || typeof msg.type !== "string") return [raw];
+  if (!msg || typeof msg !== "object" || !("type" in msg) || typeof msg.type !== "string") return [raw];
   switch (msg.type) {
     case "session.update": {
-      const session = isRecord(msg.session) ? msg.session : undefined;
+      const session = "session" in msg && msg.session && typeof msg.session === "object" ? msg.session : undefined;
       if (!session) return [];
       const frames: string[] = [];
-      if (typeof session.instructions === "string" && session.instructions.trim()) {
+      if ("instructions" in session && typeof session.instructions === "string" && session.instructions.trim()) {
         frames.push(...appendFrames(session.instructions, { type: "session.context.append", channel: "commentary" }));
       }
-      const prior = formatInitialItems(session.initial_items);
+      const prior = "initial_items" in session ? formatInitialItems(session.initial_items) : "";
       if (prior) frames.push(...appendFrames(prior, { type: "session.context.append", channel: "commentary" }));
       return frames;
     }
@@ -108,14 +109,16 @@ function translateClientMessage(raw: string): string[] {
     case "control.result":
       return [];
     case "response.speak": {
-      if (typeof msg.text !== "string" || !msg.text.trim()) return [];
-      if (typeof msg.delegation_item_id === "string" && msg.delegation_item_id) {
-        return appendFrames(`"Agent Final Message":\n\n${msg.text}`, {
+      const text = "text" in msg && typeof msg.text === "string" ? msg.text : "";
+      if (!text.trim()) return [];
+      const delegationId = "delegation_item_id" in msg && typeof msg.delegation_item_id === "string" ? msg.delegation_item_id : "";
+      if (delegationId) {
+        return appendFrames(`"Agent Final Message":\n\n${text}`, {
           type: "delegation.context.append",
-          delegation_item_id: msg.delegation_item_id,
+          delegation_item_id: delegationId,
         });
       }
-      return appendFrames(msg.text, { type: "session.context.append", channel: "speakable" });
+      return appendFrames(text, { type: "session.context.append", channel: "speakable" });
     }
     default:
       return [raw];
@@ -123,7 +126,7 @@ function translateClientMessage(raw: string): string[] {
 }
 
 function wireCode(code?: number): number {
-  return code === 1000 || (code !== undefined && code >= 3000 && code <= 4999) ? code : 1000;
+  return code === 1000 || code === 1001 || (code !== undefined && code >= 3000 && code <= 4999) ? code : 1000;
 }
 
 function dialUpstream(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<SocketData> {
@@ -166,28 +169,54 @@ function dialUpstream(url: string, headers: Record<string, string>, signal: Abor
   return promise;
 }
 
-async function isSameBridge(port: number, root: string): Promise<boolean> {
+function parsePid(raw: string | null | undefined): number | undefined {
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 1 ? n : undefined;
+}
+
+function pidAlive(pid: number): boolean {
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(500) });
-    if (!res.ok) return false;
-    const body: unknown = await res.json();
-    return isRecord(body) && body.service === SERVICE_ID && body.root === root;
-  } catch {
-    return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return !(error && typeof error === "object" && "code" in error && error.code === "ESRCH");
   }
 }
 
-function serveBridge(root: string, port: number): Bun.Server<SocketData> {
+async function probeBridge(port: number, root: string, clientPid?: number): Promise<number | undefined> {
+  const query = clientPid ? `?pid=${clientPid}` : "";
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/healthz${query}`, { signal: AbortSignal.timeout(500) });
+    if (!res.ok) return undefined;
+    const body: unknown = await res.json();
+    if (
+      body && typeof body === "object"
+      && "service" in body && body.service === SERVICE_ID
+      && "root" in body && body.root === root
+    ) {
+      return "pid" in body && typeof body.pid === "number" ? body.pid : 0;
+    }
+  } catch {}
+  return undefined;
+}
+
+function serveBridge(root: string, port: number, options?: { idleMs?: number; initialPid?: number }): Bun.Server<SocketData> {
   const calls = new Map<string, Record<string, string>>();
   const active = new Set<WebSocket>();
+  const clients = new Set<number>();
+  if (options?.initialPid) clients.add(options.initialPid);
+  let lastActivity = Date.now();
 
   const server = Bun.serve<SocketData>({
     hostname: "127.0.0.1",
     port,
     async fetch(request, srv) {
+      lastActivity = Date.now();
       const url = new URL(request.url);
       if (request.method === "GET" && url.pathname === "/healthz") {
-        return Response.json({ service: SERVICE_ID, root });
+        const pid = parsePid(url.searchParams.get("pid"));
+        if (pid) clients.add(pid);
+        return Response.json({ service: SERVICE_ID, root, pid: process.pid });
       }
       const auth = request.headers.get("authorization");
 
@@ -244,8 +273,8 @@ function serveBridge(root: string, port: number): Bun.Server<SocketData> {
         try {
           data = await dialUpstream(wsUrl.toString(), { ...(auth ? { Authorization: auth } : {}), ...protoHeaders }, request.signal);
         } catch (error) {
-          const status = isRecord(error) && typeof error.status === "number" ? error.status : 502;
-          const message = isRecord(error) && typeof error.message === "string" ? error.message : String(error);
+          const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : 502;
+          const message = error && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message : String(error);
           return new Response(message, { status });
         }
         if (!srv.upgrade(request, { data })) {
@@ -260,17 +289,21 @@ function serveBridge(root: string, port: number): Bun.Server<SocketData> {
       return new Response("Not Found", { status: 404 });
     },
     websocket: {
+      idleTimeout: 0,
       open(ws) {
+        lastActivity = Date.now();
         ws.data.downstream = ws;
         for (const frame of ws.data.buffered) if (ws.readyState === WebSocket.OPEN) ws.send(frame);
         ws.data.buffered.length = 0;
         if (ws.data.closed) ws.close(ws.data.closed.code, ws.data.closed.reason);
       },
       message(ws, message) {
+        lastActivity = Date.now();
         if (typeof message !== "string" || ws.data.upstream.readyState !== WebSocket.OPEN) return;
         for (const frame of translateClientMessage(message)) ws.data.upstream.send(frame);
       },
       close(ws, code, reason) {
+        lastActivity = Date.now();
         active.delete(ws.data.upstream);
         if (ws.data.upstream.readyState === WebSocket.OPEN || ws.data.upstream.readyState === WebSocket.CONNECTING) {
           ws.data.upstream.close(wireCode(code), reason || "");
@@ -278,9 +311,25 @@ function serveBridge(root: string, port: number): Bun.Server<SocketData> {
       },
     },
   });
-  server.unref();
+
+  let sweep: Timer | undefined;
+  const idleMs = options?.idleMs;
+  if (idleMs && idleMs > 0) {
+    sweep = setInterval(() => {
+      for (const pid of clients) if (!pidAlive(pid)) clients.delete(pid);
+      if (active.size === 0 && clients.size === 0 && Date.now() - lastActivity >= idleMs) {
+        clearInterval(sweep);
+        server.stop(true);
+        process.exit(0);
+      }
+    }, Math.min(idleMs, 30_000));
+  } else {
+    server.unref();
+  }
+
   const stopServer = server.stop.bind(server);
   server.stop = (closeActiveConnections?: boolean) => {
+    clearInterval(sweep);
     for (const upstream of active) try { upstream.close(1000, "bridge stopped"); } catch {}
     active.clear();
     calls.clear();
@@ -289,20 +338,68 @@ function serveBridge(root: string, port: number): Bun.Server<SocketData> {
   return server;
 }
 
-// Share one loopback bridge per gateway root across OMP processes on this machine.
-export async function ensureLiveBridge(root: string): Promise<LiveBridge> {
+async function spawnWorker(root: string, port: number, clientPid: number, idleMs: number): Promise<number | undefined> {
+  const child = Bun.spawn([process.execPath, import.meta.path, root, String(port), String(clientPid), String(idleMs)], {
+    env: { ...process.env, BUN_BE_BUN: "1" },
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+    detached: true,
+  });
+  child.unref();
+
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const pid = await probeBridge(port, root, clientPid);
+    if (pid !== undefined) return pid;
+    if (child.exitCode !== null) return await probeBridge(port, root, clientPid);
+    await Bun.sleep(25);
+  }
+  return undefined;
+}
+
+// Share one detached loopback bridge per gateway root across OMP processes on this machine.
+// Exits automatically once all registered OMP clients have exited and no live calls remain.
+export async function ensureLiveBridge(
+  root: string,
+  options?: { clientPid?: number; idleMs?: number },
+): Promise<LiveBridge> {
+  const clientPid = options?.clientPid ?? process.pid;
+  const idleMs = options?.idleMs ?? 30_000;
   const basePort = bridgePort(root);
   for (let offset = 0; offset < 8; offset++) {
     const port = basePort + offset;
-    try {
-      const server = serveBridge(root, port);
-      return { endpoint: `${server.url.origin}/v1`, owned: true, stop: () => server.stop(true) };
-    } catch {
-      if (await isSameBridge(port, root)) {
-        return { endpoint: `http://127.0.0.1:${port}/v1`, owned: false, stop() {} };
-      }
+    const existing = await probeBridge(port, root, clientPid);
+    if (existing !== undefined) {
+      return { endpoint: `http://127.0.0.1:${port}/v1`, pid: existing || undefined, stop() {} };
+    }
+    const started = await spawnWorker(root, port, clientPid, idleMs);
+    if (started !== undefined) {
+      return { endpoint: `http://127.0.0.1:${port}/v1`, pid: started || undefined, stop() {} };
     }
   }
   const server = serveBridge(root, 0);
-  return { endpoint: `${server.url.origin}/v1`, owned: true, stop: () => server.stop(true) };
+  return { endpoint: `${server.url.origin}/v1`, pid: process.pid, stop: () => server.stop(true) };
+}
+
+if (import.meta.main) {
+  const [root, rawPort, rawClientPid, rawIdleMs] = Bun.argv.slice(2);
+  const port = Number(rawPort);
+  if (!root || !Number.isSafeInteger(port) || port < 0 || port > 65535) process.exit(1);
+  const idleMs = Number(rawIdleMs);
+  let server: Bun.Server<SocketData>;
+  try {
+    server = serveBridge(root, port, {
+      initialPid: parsePid(rawClientPid),
+      idleMs: Number.isFinite(idleMs) && idleMs > 0 ? idleMs : 30_000,
+    });
+  } catch {
+    process.exit(2);
+  }
+  const shutdown = () => {
+    server.stop(true);
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
 }

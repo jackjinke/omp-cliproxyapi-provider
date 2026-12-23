@@ -55,7 +55,7 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
   }
   async function syncLive() {
     if (!endpoint || !bearer || !ownsLive) return;
-    if (!liveBridge || !liveBridge.owned) liveBridge = await ensureLiveBridge(root);
+    liveBridge = await ensureLiveBridge(root);
     const rawVoice = voiceSetting?.get(settings);
     const voice = normalizeVoice(typeof rawVoice === "string" ? rawVoice : undefined);
     endpoint.override(settings, voice ? `${liveBridge.endpoint}?voice=${encodeURIComponent(voice)}` : liveBridge.endpoint);

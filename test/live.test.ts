@@ -10,6 +10,13 @@ interface UpstreamFrame {
   content?: Array<{ type: string; text: string }>;
 }
 
+function stopBridgeProcess(bridge: { pid?: number; stop(): void }) {
+  bridge.stop();
+  if (bridge.pid && bridge.pid !== process.pid) {
+    try { process.kill(bridge.pid, "SIGTERM"); } catch {}
+  }
+}
+
 test("bridges OMP live.endpoint signaling and sideband messages to CLIProxyAPI /v1/live", async () => {
   const seenSignaling: { headers: Record<string, string>; body: unknown }[] = [];
   const seenSidebandHeaders: Record<string, string>[] = [];
@@ -65,7 +72,8 @@ test("bridges OMP live.endpoint signaling and sideband messages to CLIProxyAPI /
   const bridge = await ensureLiveBridge(`${cpa.url.origin}/team`);
 
   try {
-    expect(bridge.owned).toBe(true);
+    expect(bridge.pid).toBeDefined();
+    expect(bridge.pid).not.toBe(process.pid);
     const voice = normalizeVoice("Sol");
     expect(voice).toBe("glimmer");
 
@@ -178,12 +186,12 @@ test("bridges OMP live.endpoint signaling and sideband messages to CLIProxyAPI /
     ]);
     ws.close(1000, "done");
   } finally {
-    bridge.stop();
+    stopBridgeProcess(bridge);
     cpa.stop(true);
   }
 });
 
-test("reuses one shared bridge across multiple callers for the same gateway root and forwards errors/retries", async () => {
+test("shares one detached bridge across clients, survives first client exit, and forwards errors/retries", async () => {
   let sidebandAttempts = 0;
   const cpa = Bun.serve({
     hostname: "127.0.0.1",
@@ -209,32 +217,35 @@ test("reuses one shared bridge across multiple callers for the same gateway root
     websocket: { message() {} },
   });
 
-  const first = await ensureLiveBridge(cpa.url.origin);
-  const second = await ensureLiveBridge(cpa.url.origin);
+  // Simulate two separate OMP callers: first client exits shortly after; second stays alive.
+  const shortLived = Bun.spawn([process.execPath, "-e", "process.exit(0)"]);
+  await shortLived.exited;
+  const first = await ensureLiveBridge(cpa.url.origin, { clientPid: shortLived.pid, idleMs: 100 });
+  const second = await ensureLiveBridge(cpa.url.origin, { clientPid: process.pid, idleMs: 100 });
   try {
-    expect(first.owned).toBe(true);
-    expect(second.owned).toBe(false);
+    expect(first.pid).toBeDefined();
+    expect(first.pid).not.toBe(process.pid);
     expect(second.endpoint).toBe(first.endpoint);
+    expect(second.pid).toBe(first.pid);
 
-    // Stopping a non-owning handle must not shut down the shared bridge.
-    second.stop();
+    // Calling stop() on the first caller must NOT close the shared detached bridge.
+    first.stop();
 
-    // Authorization header passes straight through to CPA.
-    const unauth = await fetch(`${first.endpoint}/realtime/calls`, {
+    const unauth = await fetch(`${second.endpoint}/realtime/calls`, {
       method: "POST",
       headers: { Authorization: "Bearer wrong", "Content-Type": "application/sdp" },
       body: "v=0\r\n",
     });
     expect(unauth.status).toBe(401);
 
-    const okRes = await fetch(`${first.endpoint}/realtime/calls`, {
+    const okRes = await fetch(`${second.endpoint}/realtime/calls`, {
       method: "POST",
       headers: { Authorization: `Bearer ${cpaKey}`, "Content-Type": "application/sdp" },
       body: "v=0\r\n",
     });
     expect(okRes.status).toBe(201);
 
-    const wsUrl = new URL(`${first.endpoint}/realtime?call_id=rtc_shared_1`);
+    const wsUrl = new URL(`${second.endpoint}/realtime?call_id=rtc_shared_1`);
     wsUrl.protocol = "ws:";
     const failed = Promise.withResolvers<string>();
     const ws1: WebSocket = Reflect.construct(WebSocket, [wsUrl.toString(), { headers: { Authorization: `Bearer ${cpaKey}` } }]);
@@ -247,18 +258,8 @@ test("reuses one shared bridge across multiple callers for the same gateway root
     await opened.promise;
     expect(sidebandAttempts).toBe(2);
     ws2.close(1000, "done");
-
-    // Once the owning process stops, another OMP instance seamlessly takes over the same port.
-    first.stop();
-    const third = await ensureLiveBridge(cpa.url.origin);
-    try {
-      expect(third.owned).toBe(true);
-      expect(third.endpoint).toBe(first.endpoint);
-    } finally {
-      third.stop();
-    }
   } finally {
-    first.stop();
+    stopBridgeProcess(first);
     cpa.stop(true);
   }
 });
