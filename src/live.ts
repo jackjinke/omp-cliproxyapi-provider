@@ -1,6 +1,9 @@
 const LIVE_MODEL = "gpt-live-1.1-codex";
 const CALL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SERVICE_ID = "omp-cliproxyapi-live";
+const BRIDGE_VERSION = 2;
+const PREDIAL_TTL_MS = 30_000;
+const FLUSH_FALLBACK_MS = 250;
 const VOICE_ALIASES: Readonly<Record<string, string>> = {
   arbor: "fathom",
   spruce: "orbit",
@@ -18,6 +21,48 @@ interface SocketData {
   buffered: string[];
   closed?: { code: number; reason: string };
   downstream?: Bun.ServerWebSocket<SocketData>;
+  ready?: boolean;
+  flushTimer?: Timer;
+}
+
+interface Predial {
+  auth: string | null;
+  abort: AbortController;
+  promise: Promise<SocketData>;
+  reapTimer: Timer;
+  data?: SocketData;
+  claimed: boolean;
+}
+
+interface PendingCall {
+  protoHeaders: Record<string, string>;
+  predial?: Predial;
+}
+
+function flushDownstream(ws: Bun.ServerWebSocket<SocketData>) {
+  if (ws.data.flushTimer) {
+    clearTimeout(ws.data.flushTimer);
+    ws.data.flushTimer = undefined;
+  }
+  ws.data.ready = true;
+  for (const frame of ws.data.buffered) {
+    if (ws.readyState === WebSocket.OPEN) ws.send(frame);
+  }
+  ws.data.buffered.length = 0;
+  if (ws.data.closed && ws.readyState === WebSocket.OPEN) {
+    ws.close(ws.data.closed.code, ws.data.closed.reason);
+  }
+}
+
+function cancelPredial(predial: Predial) {
+  clearTimeout(predial.reapTimer);
+  if (predial.claimed) return;
+  predial.claimed = true;
+  predial.abort.abort();
+  const upstream = predial.data?.upstream;
+  if (upstream && (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING)) {
+    upstream.close(1000, "unclaimed");
+  }
 }
 
 export function normalizeVoice(raw: string | undefined): string | undefined {
@@ -151,8 +196,8 @@ function dialUpstream(url: string, headers: Record<string, string>, signal: Abor
   upstream.onopen = () => finish();
   upstream.onmessage = event => {
     if (typeof event.data !== "string") return;
-    if (data.downstream?.readyState === WebSocket.OPEN) data.downstream.send(event.data);
-    else if (!data.downstream) data.buffered.push(event.data);
+    if (data.ready && data.downstream?.readyState === WebSocket.OPEN) data.downstream.send(event.data);
+    else data.buffered.push(event.data);
   };
   upstream.onerror = event => {
     const detail = event instanceof ErrorEvent && event.message ? event.message : "sideband dial failed";
@@ -164,9 +209,37 @@ function dialUpstream(url: string, headers: Record<string, string>, signal: Abor
     const reason = event.reason || "";
     if (!settled) return finish({ status: 502, message: `Sideband closed (${event.code})${reason ? `: ${reason}` : ""}` });
     data.closed = { code, reason };
-    if (data.downstream?.readyState === WebSocket.OPEN) data.downstream.close(code, reason);
+    if (data.downstream?.readyState === WebSocket.OPEN) flushDownstream(data.downstream);
   };
   return promise;
+}
+
+function startPredial(root: string, callId: string, auth: string | null, protoHeaders: Record<string, string>): Predial {
+  const wsUrl = new URL(`${root}/v1/live/${encodeURIComponent(callId)}`);
+  wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+  const abort = new AbortController();
+  const promise = dialUpstream(wsUrl.toString(), { ...(auth ? { Authorization: auth } : {}), ...protoHeaders }, abort.signal);
+  const predial: Predial = {
+    auth,
+    abort,
+    promise,
+    reapTimer: setTimeout(() => cancelPredial(predial), PREDIAL_TTL_MS),
+    claimed: false,
+  };
+  predial.reapTimer.unref?.();
+  promise.then(
+    data => {
+      if (predial.claimed && abort.signal.aborted) {
+        if (data.upstream.readyState === WebSocket.OPEN || data.upstream.readyState === WebSocket.CONNECTING) {
+          data.upstream.close(1000, "unclaimed");
+        }
+        return;
+      }
+      predial.data = data;
+    },
+    () => {},
+  );
+  return predial;
 }
 
 function parsePid(raw: string | null | undefined): number | undefined {
@@ -192,6 +265,7 @@ async function probeBridge(port: number, root: string, clientPid?: number): Prom
     if (
       body && typeof body === "object"
       && "service" in body && body.service === SERVICE_ID
+      && "version" in body && body.version === BRIDGE_VERSION
       && "root" in body && body.root === root
     ) {
       return "pid" in body && typeof body.pid === "number" ? body.pid : 0;
@@ -201,7 +275,7 @@ async function probeBridge(port: number, root: string, clientPid?: number): Prom
 }
 
 function serveBridge(root: string, port: number, options?: { idleMs?: number; initialPid?: number }): Bun.Server<SocketData> {
-  const calls = new Map<string, Record<string, string>>();
+  const calls = new Map<string, PendingCall>();
   const active = new Set<WebSocket>();
   const clients = new Set<number>();
   if (options?.initialPid) clients.add(options.initialPid);
@@ -216,7 +290,7 @@ function serveBridge(root: string, port: number, options?: { idleMs?: number; in
       if (request.method === "GET" && url.pathname === "/healthz") {
         const pid = parsePid(url.searchParams.get("pid"));
         if (pid) clients.add(pid);
-        return Response.json({ service: SERVICE_ID, root, pid: process.pid });
+        return Response.json({ service: SERVICE_ID, version: BRIDGE_VERSION, root, pid: process.pid });
       }
       const auth = request.headers.get("authorization");
 
@@ -255,8 +329,15 @@ function serveBridge(root: string, port: number, options?: { idleMs?: number; in
         }
         const callId = parseCallId(upstream.headers.get("location"));
         if (!callId) return new Response("CLIProxyAPI live signaling returned no valid call ID", { status: 502 });
-        if (calls.size >= 32) calls.delete(calls.keys().next().value!);
-        calls.set(callId, protoHeaders);
+        if (calls.size >= 32) {
+          const oldestKey = calls.keys().next().value!;
+          const oldest = calls.get(oldestKey);
+          if (oldest?.predial) cancelPredial(oldest.predial);
+          calls.delete(oldestKey);
+        }
+        // Pre-dial the upstream sideband while OMP negotiates WebRTC ICE so GET /v1/realtime
+        // upgrades over loopback immediately instead of adding a remote RTT while oai-events is open.
+        calls.set(callId, { protoHeaders, predial: startPredial(root, callId, auth, protoHeaders) });
         return new Response(body, {
           status: upstream.status,
           headers: { "Content-Type": "application/sdp", Location: `/v1/realtime/calls/${encodeURIComponent(callId)}` },
@@ -266,16 +347,46 @@ function serveBridge(root: string, port: number, options?: { idleMs?: number; in
       if (request.method === "GET" && url.pathname === "/v1/realtime") {
         const callId = url.searchParams.get("call_id")?.trim() ?? "";
         if (!CALL_ID_PATTERN.test(callId)) return new Response("Invalid call_id", { status: 400 });
-        const protoHeaders = calls.get(callId) ?? { "OpenAI-Alpha": "quicksilver=v2", Originator: "Codex Desktop" };
+        const entry = calls.get(callId);
+        const protoHeaders = entry?.protoHeaders ?? { "OpenAI-Alpha": "quicksilver=v2", Originator: "Codex Desktop" };
         const wsUrl = new URL(`${root}/v1/live/${encodeURIComponent(callId)}`);
         wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-        let data: SocketData;
-        try {
-          data = await dialUpstream(wsUrl.toString(), { ...(auth ? { Authorization: auth } : {}), ...protoHeaders }, request.signal);
-        } catch (error) {
-          const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : 502;
-          const message = error && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message : String(error);
-          return new Response(message, { status });
+        let data: SocketData | undefined;
+        const predial = entry?.predial && !entry.predial.claimed && entry.predial.auth === auth ? entry.predial : undefined;
+        if (predial && entry) {
+          entry.predial = undefined;
+          predial.claimed = true;
+          clearTimeout(predial.reapTimer);
+          const onAbort = () => predial.abort.abort();
+          if (request.signal.aborted) onAbort();
+          else request.signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            const candidate = await predial.promise;
+            if (request.signal.aborted) {
+              if (candidate.upstream.readyState === WebSocket.OPEN || candidate.upstream.readyState === WebSocket.CONNECTING) {
+                candidate.upstream.close(1000, "aborted");
+              }
+              return new Response("Aborted", { status: 499 });
+            }
+            if (!candidate.closed && candidate.upstream.readyState === WebSocket.OPEN) {
+              data = candidate;
+            }
+          } catch (error) {
+            const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : 502;
+            const message = error && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message : String(error);
+            return new Response(message, { status });
+          } finally {
+            request.signal.removeEventListener("abort", onAbort);
+          }
+        }
+        if (!data) {
+          try {
+            data = await dialUpstream(wsUrl.toString(), { ...(auth ? { Authorization: auth } : {}), ...protoHeaders }, request.signal);
+          } catch (error) {
+            const status = error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : 502;
+            const message = error && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message : String(error);
+            return new Response(message, { status });
+          }
         }
         if (!srv.upgrade(request, { data })) {
           data.upstream.close(1000, "upgrade failed");
@@ -293,17 +404,30 @@ function serveBridge(root: string, port: number, options?: { idleMs?: number; in
       open(ws) {
         lastActivity = Date.now();
         ws.data.downstream = ws;
-        for (const frame of ws.data.buffered) if (ws.readyState === WebSocket.OPEN) ws.send(frame);
-        ws.data.buffered.length = 0;
-        if (ws.data.closed) ws.close(ws.data.closed.code, ws.data.closed.reason);
+        if (ws.data.closed) {
+          flushDownstream(ws);
+          return;
+        }
+        // Hold upstream frames (e.g. `session.started`) until OMP sends its initial `session.update`
+        // (immediately before setting LiveTransport.#state = "connected"), with a short fallback.
+        ws.data.flushTimer = setTimeout(() => {
+          if (ws.readyState === WebSocket.OPEN) flushDownstream(ws);
+        }, FLUSH_FALLBACK_MS);
+        ws.data.flushTimer.unref?.();
       },
       message(ws, message) {
         lastActivity = Date.now();
-        if (typeof message !== "string" || ws.data.upstream.readyState !== WebSocket.OPEN) return;
-        for (const frame of translateClientMessage(message)) ws.data.upstream.send(frame);
+        if (typeof message === "string" && ws.data.upstream.readyState === WebSocket.OPEN) {
+          for (const frame of translateClientMessage(message)) ws.data.upstream.send(frame);
+        }
+        if (!ws.data.ready) flushDownstream(ws);
       },
       close(ws, code, reason) {
         lastActivity = Date.now();
+        if (ws.data.flushTimer) {
+          clearTimeout(ws.data.flushTimer);
+          ws.data.flushTimer = undefined;
+        }
         active.delete(ws.data.upstream);
         if (ws.data.upstream.readyState === WebSocket.OPEN || ws.data.upstream.readyState === WebSocket.CONNECTING) {
           ws.data.upstream.close(wireCode(code), reason || "");
@@ -330,6 +454,7 @@ function serveBridge(root: string, port: number, options?: { idleMs?: number; in
   const stopServer = server.stop.bind(server);
   server.stop = (closeActiveConnections?: boolean) => {
     clearInterval(sweep);
+    for (const call of calls.values()) if (call.predial) cancelPredial(call.predial);
     for (const upstream of active) try { upstream.close(1000, "bridge stopped"); } catch {}
     active.clear();
     calls.clear();

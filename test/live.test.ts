@@ -22,6 +22,7 @@ test("bridges OMP live.endpoint signaling and sideband messages to CLIProxyAPI /
   const seenSidebandHeaders: Record<string, string>[] = [];
   const receivedByUpstream: UpstreamFrame[] = [];
   const allUpstreamReceived = Promise.withResolvers<void>();
+  const upstreamConnected = Promise.withResolvers<void>();
   let upstreamSocket: Bun.ServerWebSocket<unknown> | undefined;
 
   const cpa = Bun.serve({
@@ -59,6 +60,7 @@ test("bridges OMP live.endpoint signaling and sideband messages to CLIProxyAPI /
     websocket: {
       open(ws) {
         upstreamSocket = ws;
+        upstreamConnected.resolve();
         ws.send(JSON.stringify({ type: "session.started", session: { id: "sess_live_1" } }));
       },
       message(_ws, message) {
@@ -97,6 +99,12 @@ test("bridges OMP live.endpoint signaling and sideband messages to CLIProxyAPI /
       },
     });
 
+    // Upstream sideband should already be pre-dialed before OMP opens GET /v1/realtime.
+    await upstreamConnected.promise;
+    expect(seenSidebandHeaders).toHaveLength(1);
+    expect(seenSidebandHeaders[0]["openai-alpha"]).toBe("quicksilver=v2");
+    expect(seenSidebandHeaders[0]["x-session-id"]).toBe(seenSignaling[0].headers["x-session-id"]);
+
     const sidebandUrl = new URL(`${bridge.endpoint}/realtime?call_id=rtc_call_42`);
     sidebandUrl.protocol = "ws:";
     const downstreamEvents: unknown[] = [];
@@ -115,8 +123,10 @@ test("bridges OMP live.endpoint signaling and sideband messages to CLIProxyAPI /
     };
     await downstreamOpened.promise;
 
-    expect(seenSidebandHeaders[0]["openai-alpha"]).toBe("quicksilver=v2");
-    expect(seenSidebandHeaders[0]["x-session-id"]).toBe(seenSignaling[0].headers["x-session-id"]);
+    // Round-trip to the bridge so any eager open() flush would have landed; `session.started`
+    // must still be held until OMP sends `session.update`.
+    expect((await fetch(new URL("/healthz", bridge.endpoint))).ok).toBe(true);
+    expect(downstreamEvents).toEqual([]);
 
     const longInstructions = "你".repeat(200) + "🚀";
     ws.send(JSON.stringify({
@@ -247,6 +257,11 @@ test("shares one detached bridge across clients, survives first client exit, and
 
     const wsUrl = new URL(`${second.endpoint}/realtime?call_id=rtc_shared_1`);
     wsUrl.protocol = "ws:";
+    const wrongAuth = Promise.withResolvers<string>();
+    const wsBad: WebSocket = Reflect.construct(WebSocket, [wsUrl.toString(), { headers: { Authorization: "Bearer wrong" } }]);
+    wsBad.onerror = event => wrongAuth.resolve(event instanceof ErrorEvent ? event.message : "error");
+    expect(await wrongAuth.promise).toContain("401");
+
     const failed = Promise.withResolvers<string>();
     const ws1: WebSocket = Reflect.construct(WebSocket, [wsUrl.toString(), { headers: { Authorization: `Bearer ${cpaKey}` } }]);
     ws1.onerror = event => failed.resolve(event instanceof ErrorEvent ? event.message : "error");
