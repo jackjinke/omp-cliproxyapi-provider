@@ -16,7 +16,7 @@ The URL above is the default. Use HTTPS off loopback. Reverse-proxy prefixes are
 
 **Use a separate OMP profile if you also call vendors directly.** For each discovered family the extension takes over the native provider's endpoint and config key, ahead of stored logins. Remove overlapping `models.yml` routes, credentials and discovery settings from that profile. This is not a network sandbox: unrelated providers and other OMP features keep their own settings.
 
-Select a listed model with `/model` or `omp --model anthropic/claude-opus-4-6`. Use `/cliproxyapi-refresh` to reload the roster. A failed fetch leaves the current registrations intact. Startup queries the gateway directly; `CLIPROXYAPI_STARTUP_TIMEOUT_MS` sets the request timeout (default 15000 ms).
+Select a listed model with `/model` or `omp --model anthropic/claude-opus-4-6`. Use `/cliproxyapi-refresh` to reload the roster. A failed fetch leaves the current registrations intact. Warm startups register immediately from the local cache under `cache/cliproxyapi` and refresh in the background; cold startups query the gateway with `CLIPROXYAPI_STARTUP_TIMEOUT_MS` (default 15000 ms).
 
 ## Routing
 

@@ -12,9 +12,9 @@ const routes = {
   deepseek: chat, moonshot: chat, xai: chat, mistral: chat, openai: chat, cliproxyapi: chat,
 } as const;
 
-type Provider = keyof typeof routes;
+export type Provider = keyof typeof routes;
 type Row = Record<string, unknown>;
-type GatewayModel = ModelSpec & { provider: Provider; contextWindow: number; maxTokens: number };
+export type GatewayModel = ModelSpec & { provider: Provider; contextWindow: number; maxTokens: number };
 export type Overrides = Record<string, Row>;
 
 export function gatewayRoot(value: string): string {
