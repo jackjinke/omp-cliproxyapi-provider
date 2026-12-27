@@ -31,7 +31,6 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
     overrides,
     { cacheDir: join(agentDir, "cache", "cliproxyapi") },
   );
-  const settings = api.pi.settings;
   const endpoint = lookup("live.endpoint");
   const bearer = lookup("live.apiKey");
   const voiceSetting = lookup("live.voice");
@@ -45,6 +44,7 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
 
   function applyLiveOverride(bridge: LiveBridge) {
     if (!endpoint || !bearer || !ownsLive) return;
+    const settings = api.pi.settings;
     const rawVoice = voiceSetting?.get(settings);
     const voice = normalizeVoice(typeof rawVoice === "string" ? rawVoice : undefined);
     endpoint.override(settings, voice ? `${bridge.endpoint}?voice=${encodeURIComponent(voice)}` : bridge.endpoint);
@@ -85,14 +85,16 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
       });
   }
 
-  function updateLiveOwnership(providers: ReadonlyMap<string, string>, syncNow: boolean) {
+  function updateLiveOwnership(providers: ReadonlyMap<string, string>) {
     // Never pair a user-supplied Live destination with the gateway's bearer (or vice versa).
     if (endpoint && bearer && providers.has("openai-codex")) {
+      const settings = api.pi.settings;
       if (ownsLive || (!endpoint.isConfigured(settings) && !bearer.isConfigured(settings) && !lookup("live.provider")?.isConfigured(settings))) {
         ownsLive = true;
-        if (syncNow) scheduleLiveSync();
+        scheduleLiveSync();
       }
     } else if (ownsLive) {
+      const settings = api.pi.settings;
       endpoint?.clearOverride(settings);
       bearer?.clearOverride(settings);
       stopLive();
@@ -112,7 +114,7 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
     // A saved model may have disappeared from the roster. Only the gateway
     // may reject that ID; never send the gateway key to the old endpoint.
     if (listed?.baseUrl === baseUrl) {
-      if (sameModelRoute(current, listed, ctx.modelRegistry, settings)) return;
+      if (sameModelRoute(current, listed, ctx.modelRegistry, api.pi.settings)) return;
       if (!await api.setModel(listed)) throw new Error(`Cannot select ${current.provider}/${current.id} on CLIProxyAPI`);
       return;
     }
@@ -142,7 +144,7 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
       const result = await gateway.refresh(abort.signal);
       const ctx = activeCtx;
       if (!ctx || abort.signal.aborted || gen !== refreshGen) return;
-      updateLiveOwnership(result.providers, true);
+      updateLiveOwnership(result.providers);
       if (result.changed.length > 0) await publish(ctx, result.changed);
     } catch (error) {
       if (!abort.signal.aborted && activeCtx) {
@@ -155,12 +157,9 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
 
   const cached = gateway.loadCache();
   let pendingBackgroundRefresh = Boolean(cached);
-  if (cached) {
-    updateLiveOwnership(cached.providers, false);
-  } else {
+  if (!cached) {
     try {
-      const initial = await gateway.refresh();
-      updateLiveOwnership(initial.providers, false);
+      await gateway.refresh();
     } catch (error) {
       // Keep OMP from caching this extension as startup-deferrable for 30 days.
       gateway.registerPlaceholder();
@@ -171,7 +170,7 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
   api.on("session_start", async (_event, ctx) => {
     activeCtx = ctx;
     await publish(ctx);
-    scheduleLiveSync();
+    updateLiveOwnership(gateway.providers);
     if (pendingBackgroundRefresh) {
       pendingBackgroundRefresh = false;
       void backgroundRefresh();
@@ -180,7 +179,7 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
   api.on("session_switch", async (_event, ctx) => {
     activeCtx = ctx;
     await selectRoute(ctx);
-    scheduleLiveSync();
+    updateLiveOwnership(gateway.providers);
   });
   api.on("session_shutdown", () => {
     activeCtx = undefined;
@@ -197,7 +196,7 @@ export default async function cliproxyapiOmpExtension(api: ExtensionAPI) {
         pendingBackgroundRefresh = false;
         refreshGen++;
         const result = await gateway.refresh();
-        updateLiveOwnership(result.providers, true);
+        updateLiveOwnership(result.providers);
         await publish(ctx, result.changed);
         const notice = `CLIProxyAPI: ${[...result.providers.keys()].join(", ") || "no visible models"}`;
         ctx.ui.notify(notice, "info");

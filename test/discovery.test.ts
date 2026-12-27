@@ -322,3 +322,58 @@ test("warm extension startup does not block on network, skip-refreshes matching 
     rmSync(agentDir, { recursive: true, force: true });
   }
 });
+
+test("extension load does not touch api.pi.settings during plugin validation (cold or cached with openai-codex)", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "omp-cpa-validate-"));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    return Response.json({ models: [{ slug: "gpt-6.3-astra" }, { slug: "claude-opus-4-6" }] });
+  } });
+
+  const prevKey = process.env.CLIPROXYAPI_API_KEY;
+  const prevUrl = process.env.CLIPROXYAPI_BASE_URL;
+  process.env.CLIPROXYAPI_API_KEY = key;
+  process.env.CLIPROXYAPI_BASE_URL = server.url.origin;
+
+  function makeValidatingApi() {
+    const providers = new Map<string, ProviderConfig>();
+    const uninitializedSettings = new Proxy({}, {
+      get() {
+        throw new Error("Settings not initialized. Call Settings.init() first.");
+      },
+    });
+    const extApi = {
+      pi: {
+        getAgentDir: () => agentDir,
+        get settings() {
+          return uninitializedSettings;
+        },
+      },
+      registerProvider(name: string, config: ProviderConfig) {
+        providers.set(name, { ...providers.get(name), ...config });
+      },
+      unregisterProvider(name: string) { providers.delete(name); },
+      on() {},
+      registerCommand() {},
+    } as unknown as ExtensionAPI;
+    return { extApi, providers };
+  }
+
+  try {
+    // Cold load (populates disk cache) must not touch Settings or fall back to placeholder.
+    const cold = makeValidatingApi();
+    await cliproxyapiOmpExtension(cold.extApi);
+    expect([...cold.providers.keys()].sort()).toEqual(["anthropic", "openai-codex"]);
+
+    // Warm cached load (the path hit by `omp plugin upgrade` / `doctor --load-extensions`) must succeed.
+    const warm = makeValidatingApi();
+    await cliproxyapiOmpExtension(warm.extApi);
+    expect([...warm.providers.keys()].sort()).toEqual(["anthropic", "openai-codex"]);
+  } finally {
+    if (prevKey === undefined) delete process.env.CLIPROXYAPI_API_KEY;
+    else process.env.CLIPROXYAPI_API_KEY = prevKey;
+    if (prevUrl === undefined) delete process.env.CLIPROXYAPI_BASE_URL;
+    else process.env.CLIPROXYAPI_BASE_URL = prevUrl;
+    server.stop(true);
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
